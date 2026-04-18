@@ -1,0 +1,148 @@
+name: SEO Heist - Daily Content Generation
+
+on:
+  schedule:
+    # Run twice daily Mon-Sat (9am and 3pm UTC)
+    - cron: '0 9 * * 1-6'
+    - cron: '0 15 * * 1-6'
+  workflow_dispatch:
+    inputs:
+      post_count:
+        description: 'Number of posts to generate'
+        required: false
+        default: '1'
+
+permissions:
+  contents: write
+  id-token: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  scrape-and-prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      idea_title: ${{ steps.get-idea.outputs.title }}
+      idea_keywords: ${{ steps.get-idea.outputs.keywords }}
+      idea_category: ${{ steps.get-idea.outputs.category }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Scrape and extract ideas
+        run: |
+          python sitemap_scraper.py
+          python title_extractor.py
+
+      - name: Get next content idea
+        id: get-idea
+        run: |
+          python3 << 'EOF'
+          import json
+          import random
+          from pathlib import Path
+
+          ideas_path = Path("data/enriched/content_ideas.json")
+          used_path = Path("data/used_ideas.json")
+
+          with open(ideas_path) as f:
+              ideas = json.load(f)
+
+          used = []
+          if used_path.exists():
+              with open(used_path) as f:
+                  used = json.load(f)
+
+          available = [i for i in ideas if i['original_url'] not in used and i['priority'] >= 20]
+
+          if not available:
+              available = [i for i in ideas if i['priority'] >= 20]
+              used = []
+
+          idea = random.choice(available[:50])
+
+          used.append(idea['original_url'])
+          with open(used_path, 'w') as f:
+              json.dump(used, f)
+
+          import os
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"title={idea['original_title']}\n")
+              f.write(f"keywords={','.join(idea['keywords'][:5])}\n")
+              f.write(f"category={idea['category']}\n")
+
+          print(f"Selected: {idea['original_title']}")
+          EOF
+
+      - name: Save scraped data
+        uses: actions/upload-artifact@v4
+        with:
+          name: scraped-data
+          path: data/
+
+  generate-content:
+    needs: scrape-and-prepare
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download scraped data
+        uses: actions/download-artifact@v4
+        with:
+          name: scraped-data
+          path: data/
+
+      - name: Generate blog post with Claude Code
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt: |
+            You are writing for the brand described in BRAND_REFERENCE.md.
+            READ that file FIRST before doing anything else.
+
+            Generate a blog post based on this topic:
+
+            Topic: ${{ needs.scrape-and-prepare.outputs.idea_title }}
+            Keywords: ${{ needs.scrape-and-prepare.outputs.idea_keywords }}
+            Category: ${{ needs.scrape-and-prepare.outputs.idea_category }}
+
+            Requirements:
+            1. Create a NEW, UNIQUE title (don't copy the original)
+            2. Write 1200-1800 words of high-quality content
+            3. Use H2 and H3 headings
+            4. Include practical, actionable tips
+            5. Add a CTA that matches the CTA Format section of BRAND_REFERENCE.md
+            6. Make it SEO-optimized for the keywords
+            7. Match the brand voice defined in BRAND_REFERENCE.md
+
+            Save the post as a markdown file at:
+            generated/post-$(date +%Y%m%d-%H%M).md
+
+            Include YAML frontmatter with: title, slug, meta_description, keywords
+          claude_args: "--allowedTools Read,Write,Edit,Bash --max-turns 10"
+
+      - name: Upload generated post
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-post-${{ github.run_number }}
+          path: generated/
+          retention-days: 30
+
+      - name: Commit new content
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add data/ generated/ || true
+          git diff --staged --quiet || git commit -m "🤖 SEO Heist: New post $(date +%Y-%m-%d)"
+          git push || echo "No changes to push"

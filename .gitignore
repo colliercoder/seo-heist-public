@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Environment
+.env
+
+# OS
+.DS_Store
+
+# Generated / scraped output — regenerated on every run.
+# These are user-specific and shouldn't be committed to a shared fork.
+data/
+generated/
+generated_charts/
+generated_images/
+published/
